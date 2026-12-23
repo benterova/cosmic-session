@@ -11,12 +11,12 @@ mod systemd;
 
 use color_eyre::Result;
 use color_eyre::eyre::WrapErr;
-use launch_pad::ProcessManager;
 use launch_pad::process::Process;
+use launch_pad::{ProcessKey, ProcessManager};
 use service::SessionRequest;
-use std::borrow::Cow;
 use std::env;
 use std::os::fd::AsRawFd;
+use std::pin::Pin;
 use std::sync::Arc;
 #[cfg(any(feature = "autostart", feature = "systemd"))]
 use std::{path::Path, sync::OnceLock};
@@ -24,8 +24,8 @@ use std::{path::Path, sync::OnceLock};
 use systemd::{get_systemd_env, spawn_scope};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::{Receiver, Sender};
-use tokio::sync::{Mutex, oneshot};
-use tokio::time::Duration;
+use tokio::sync::{Mutex, Notify, oneshot};
+use tokio::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use tracing::metadata::LevelFilter;
@@ -221,36 +221,15 @@ async fn start(
 		}
 	};
 
-	let stdout_span = info_span!(parent: None, "cosmic-settings-daemon");
-	let stderr_span = stdout_span.clone();
-	let (settings_exit_tx, settings_exit_rx) = oneshot::channel();
-	let settings_exit_tx = Arc::new(std::sync::Mutex::new(Some(settings_exit_tx)));
-	let settings_daemon = process_manager
-		.start(
-			Process::new()
-				.with_executable("cosmic-settings-daemon")
-				.with_env(env_vars.iter().cloned())
-				.with_on_stdout(move |_, _, line| {
-					let stdout_span = stdout_span.clone();
-					async move {
-						info!("{}", line);
-					}
-					.instrument(stdout_span)
-				})
-				.with_on_stderr(move |_, _, line| {
-					let stderr_span = stderr_span.clone();
-					async move {
-						warn!("{}", line);
-					}
-					.instrument(stderr_span)
-				})
-				.with_on_exit(move |_, _, _, will_restart| {
-					if !will_restart && let Some(tx) = settings_exit_tx.lock().unwrap().take() {
-						_ = tx.send(());
-					}
-					async {}
-				}),
-		)
+	let settings_daemon = Component::new(
+		"cosmic-settings-daemon",
+		&process_manager,
+		&env_vars,
+		token.child_token(),
+	)
+	.without_scope();
+	settings_daemon
+		.start(0)
 		.await
 		.expect("failed to start settings daemon");
 
@@ -328,32 +307,23 @@ async fn start(
 	);
 	drop(guard);
 
-	let span = info_span!(parent: None, "cosmic-app-library");
-	start_component("cosmic-app-library", span, &process_manager, &env_vars).await;
+	start_component("cosmic-app-library", &process_manager, &env_vars, &token).await;
 
-	let span = info_span!(parent: None, "cosmic-launcher");
-	start_component("cosmic-launcher", span, &process_manager, &env_vars).await;
+	start_component("cosmic-launcher", &process_manager, &env_vars, &token).await;
 
-	let span = info_span!(parent: None, "cosmic-workspaces");
-	start_component("cosmic-workspaces", span, &process_manager, &env_vars).await;
+	start_component("cosmic-workspaces", &process_manager, &env_vars, &token).await;
 
-	let span = info_span!(parent: None, "cosmic-osd");
-	start_component("cosmic-osd", span, &process_manager, &env_vars).await;
+	start_component("cosmic-osd", &process_manager, &env_vars, &token).await;
 
-	let span = info_span!(parent: None, "cosmic-osk");
-	start_component("cosmic-osk", span, &process_manager, &env_vars).await;
+	start_component("cosmic-osk", &process_manager, &env_vars, &token).await;
 
-	let span = info_span!(parent: None, "cosmic-bg");
-	start_component("cosmic-bg", span, &process_manager, &env_vars).await;
+	start_component("cosmic-bg", &process_manager, &env_vars, &token).await;
 
-	let span = info_span!(parent: None, "cosmic-greeter");
-	start_component("cosmic-greeter", span, &process_manager, &env_vars).await;
+	start_component("cosmic-greeter", &process_manager, &env_vars, &token).await;
 
-	let span = info_span!(parent: None, "cosmic-files-applet");
-	start_component("cosmic-files-applet", span, &process_manager, &env_vars).await;
+	start_component("cosmic-files-applet", &process_manager, &env_vars, &token).await;
 
-	let span = info_span!(parent: None, "cosmic-idle");
-	start_component("cosmic-idle", span, &process_manager, &env_vars).await;
+	start_component("cosmic-idle", &process_manager, &env_vars, &token).await;
 
 	#[cfg(feature = "autostart")]
 	if !*is_systemd_used() {
@@ -493,38 +463,87 @@ async fn start(
 
 	compositor_handle.abort();
 	token.cancel();
-	if let Err(err) = process_manager.stop_process(settings_daemon).await {
-		tracing::error!(?err, "Failed to gracefully stop settings daemon.");
-	} else {
-		match tokio::time::timeout(Duration::from_secs(1), settings_exit_rx).await {
-			Ok(Ok(_)) => {}
-			_ => {
-				tracing::error!("Settings daemon process did not respond to the request to stop.");
-			}
-		};
-	};
+	settings_daemon.stop().await;
 
 	tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 	Ok(status)
 }
 
 async fn start_component(
-	cmd: impl Into<Cow<'static, str>>,
-	span: tracing::Span,
+	cmd: &'static str,
 	process_manager: &ProcessManager,
 	env_vars: &[(String, String)],
+	token: &CancellationToken,
 ) {
-	let stdout_span = span.clone();
-	let stderr_span = span.clone();
-	let stderr_span_clone = stderr_span.clone();
-	let cmd = cmd.into();
-	let cmd_clone = cmd.clone();
+	let component = Component::new(cmd, process_manager, env_vars, token.child_token());
+	if let Err(err) = component.start(0).await {
+		let _enter = component.span.enter();
+		error!("failed to start {}: {}", cmd, err);
+	}
+}
 
-	if let Err(err) = process_manager
-		.start(
-			Process::new()
-				.with_executable(cmd.clone())
-				.with_env(env_vars.iter().cloned())
+/// How long a component has to run before earlier exits no longer count.
+const STABLE_AFTER: Duration = Duration::from_secs(60);
+
+/// Delay before a component is started again after `attempt` short runs in a row.
+fn restart_delay(attempt: u32) -> Duration {
+	Duration::from_millis(250 << attempt.min(8)).min(Duration::from_secs(60))
+}
+
+/// A part of the session that has to be running for as long as the session does.
+///
+/// launch-pad starts a process again when it fails or is killed by a signal, but not when it
+/// exits with status 0. Several components catch SIGTERM and do just that, which left the session
+/// without them until the next login. Those are started again here.
+#[derive(Clone)]
+struct Component {
+	cmd: &'static str,
+	span: tracing::Span,
+	process_manager: ProcessManager,
+	env_vars: Arc<Vec<(String, String)>>,
+	/// Cancelled when the session ends
+	token: CancellationToken,
+	scope: bool,
+	key: Arc<std::sync::Mutex<Option<ProcessKey>>>,
+	exited: Arc<Notify>,
+}
+
+impl Component {
+	fn new(
+		cmd: &'static str,
+		process_manager: &ProcessManager,
+		env_vars: &[(String, String)],
+		token: CancellationToken,
+	) -> Self {
+		Self {
+			cmd,
+			span: info_span!(parent: None, "component", name = cmd),
+			process_manager: process_manager.clone(),
+			env_vars: Arc::new(env_vars.to_vec()),
+			token,
+			scope: true,
+			key: Arc::default(),
+			exited: Arc::default(),
+		}
+	}
+
+	/// Leave the process in the scope of the session.
+	fn without_scope(mut self) -> Self {
+		self.scope = false;
+		self
+	}
+
+	/// Boxed, because the exit callback calls it again.
+	fn start(&self, attempt: u32) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
+		let this = self.clone();
+		Box::pin(async move {
+			let started = Instant::now();
+			let (stdout_span, stderr_span) = (this.span.clone(), this.span.clone());
+			let on_exit = this.clone();
+			let scope = this.scope;
+			let process = Process::new()
+				.with_executable(this.cmd)
+				.with_env(this.env_vars.iter().cloned())
 				.with_on_stdout(move |_, _, line| {
 					let stdout_span = stdout_span.clone();
 					async move {
@@ -541,7 +560,8 @@ async fn start_component(
 				})
 				.with_on_start(move |pman, pkey, _will_restart| async move {
 					#[cfg(feature = "systemd")]
-					if *is_systemd_used()
+					if scope
+						&& *is_systemd_used()
 						&& let Ok((innr_cmd, Some(pid))) = pman.get_exe_and_pid(pkey).await
 						&& let Err(err) = spawn_scope(innr_cmd.clone(), vec![pid]).await
 					{
@@ -551,17 +571,71 @@ async fn start_component(
 						);
 					};
 				})
-				.with_on_exit(move |mut _pman, _key, err_code, _will_restart| {
-					if let Some(err) = err_code {
-						error!("{cmd_clone} exited with error {}", err.to_string());
-					}
+				.with_on_exit(move |_, _, code, will_restart| {
+					on_exit.exited(code, will_restart, attempt, started);
 					async {}
-				}),
-		)
-		.await
-	{
-		let _enter = stderr_span_clone.enter();
-		error!("failed to start {}: {}", cmd, err);
+				});
+			let key = this.process_manager.start(process).await?;
+			*this.key.lock().unwrap() = Some(key);
+			Ok(())
+		})
+	}
+
+	fn exited(&self, code: Option<i32>, will_restart: bool, attempt: u32, started: Instant) {
+		if self.token.is_cancelled() || self.process_manager.is_stopped() {
+			self.exited.notify_one();
+			return;
+		}
+		match code {
+			Some(code) => error!("{} exited with status {code}", self.cmd),
+			None => error!("{} was ended by a signal", self.cmd),
+		}
+		if will_restart {
+			return;
+		}
+
+		let this = self.clone();
+		let mut attempt = if started.elapsed() >= STABLE_AFTER {
+			0
+		} else {
+			attempt + 1
+		};
+		tokio::spawn(async move {
+			loop {
+				let delay = restart_delay(attempt);
+				info!("starting {} again in {} ms", this.cmd, delay.as_millis());
+				tokio::select! {
+					() = this.token.cancelled() => return,
+					() = tokio::time::sleep(delay) => {}
+				}
+				if this.process_manager.is_stopped() {
+					return;
+				}
+				match this.start(attempt).await {
+					Ok(()) => return,
+					Err(err) => {
+						error!("failed to start {} again: {err}", this.cmd);
+						attempt += 1;
+					}
+				}
+			}
+		});
+	}
+
+	/// Stop the process at the end of the session, and wait for it a moment.
+	async fn stop(&self) {
+		self.token.cancel();
+		let Some(key) = self.key.lock().unwrap().take() else {
+			return;
+		};
+		if let Err(err) = self.process_manager.stop_process(key).await {
+			error!(?err, "Failed to gracefully stop {}.", self.cmd);
+		} else if tokio::time::timeout(Duration::from_secs(1), self.exited.notified())
+			.await
+			.is_err()
+		{
+			error!("{} did not respond to the request to stop.", self.cmd);
+		}
 	}
 }
 
@@ -571,4 +645,16 @@ async fn start_component(
 fn is_systemd_used() -> &'static bool {
 	static IS_SYSTEMD_USED: OnceLock<bool> = OnceLock::new();
 	IS_SYSTEMD_USED.get_or_init(|| Path::new("/run/systemd/system").exists())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn delay_grows_up_to_a_minute() {
+		assert_eq!(restart_delay(0), Duration::from_millis(250));
+		assert_eq!(restart_delay(3), Duration::from_secs(2));
+		assert_eq!(restart_delay(100), Duration::from_secs(60));
+	}
 }

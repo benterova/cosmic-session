@@ -7,6 +7,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use tokio::sync::Mutex;
+use tokio::time::Duration;
 use tracing::Instrument;
 
 pub const PANEL_NOTIFICATIONS_FD: &str = "PANEL_NOTIFICATIONS_FD";
@@ -63,7 +64,7 @@ pub fn notifications_process(
 			}
 			.instrument(stderr_span)
 		})
-		.with_on_exit(move |pman, my_key, _, will_restart| {
+		.with_on_exit(move |pman, my_key, code, will_restart| {
 			// force restart of notifications / panel when the other exits
 			// also update the environment variables to use the new socket
 			let (my_fd, their_fd) = create_socket().expect("Failed to create notification socket");
@@ -95,10 +96,43 @@ pub fn notifications_process(
 				my_env_vars.clone(),
 			);
 			let restart_key = restart_key.clone();
+			let own_key = key.clone();
+			let (own_span, peer_span) = (span.clone(), restart_span.clone());
 
 			let mut pman_clone = pman.clone();
 			async move {
-				if will_restart {
+				if !will_restart {
+					// Either stopped below because the other one exited, or it ended by itself with
+					// status 0, which launch-pad takes as final. The session needs both.
+					if pman.is_stopped() || *own_key.lock().await != Some(my_key) {
+						return;
+					}
+					error!("{cmd} exited with status {code:?}, starting it again");
+					tokio::time::sleep(Duration::from_secs(1)).await;
+					if pman.is_stopped() {
+						return;
+					}
+					if let Some(old) = restart_key.lock().await.take() {
+						_ = pman.stop_process(old).await;
+					}
+					let own_process = notifications_process(
+						own_span,
+						cmd,
+						own_key.clone(),
+						my_env_vars,
+						my_fd,
+						peer_span,
+						restart_cmd,
+						restart_key.clone(),
+						their_env_vars,
+					);
+					for (process, key) in [(own_process, own_key), (new_process, restart_key)] {
+						match pman.start(process).await {
+							Ok(new) => *key.lock().await = Some(new),
+							Err(why) => error!(?why, "Failed to start a component again"),
+						}
+					}
+				} else {
 					if let Err(why) = pman_clone.update_process_env(&my_key, my_env_vars).await {
 						error!(?why, "Failed to update environment variables");
 					}
@@ -109,7 +143,7 @@ pub fn notifications_process(
 						error!(?why, "Failed to update fds");
 					}
 
-					let Some(old) = *restart_key.lock().await else {
+					let Some(old) = restart_key.lock().await.take() else {
 						error!("Couldn't stop previous invocation of {}", cmd);
 						return;
 					};
