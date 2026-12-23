@@ -307,12 +307,7 @@ async fn start(
 	);
 	drop(guard);
 
-	start_component("cosmic-app-library", &process_manager, &env_vars, &token).await;
-
-	start_component("cosmic-launcher", &process_manager, &env_vars, &token).await;
-
-	start_component("cosmic-workspaces", &process_manager, &env_vars, &token).await;
-
+	// The launcher, the application library and the workspace overview start on their first use.
 	start_component("cosmic-osd", &process_manager, &env_vars, &token).await;
 
 	start_component("cosmic-osk", &process_manager, &env_vars, &token).await;
